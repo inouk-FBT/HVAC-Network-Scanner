@@ -3,7 +3,21 @@
 All notable changes to this project are documented here.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [2.2.0] — 2026-04-20
+## [Unreleased]
+
+### Added
+
+- **BACnet `ReadRange` (Trend Log support).** New `codec.build_read_range()` /
+  `codec.parse_read_range_ack()` and `BACnetClient.read_trend_log()` /
+  `read_range()` / `read_record_count()`. Reads a Trend Log's `log-buffer`
+  using a `ByPosition` range — a negative `count` returns the most-recent
+  records. The ACK parser decodes each `BACnetLogRecord` (application-tagged
+  Date+Time timestamp + context-tagged Real `logDatum`) into
+  `(timestamp, value)` tuples, and returns `[]` for error/unparseable
+  responses. New `PROP_IDS` entries: `log-buffer` (131), `record-count` (141),
+  `total-record-count` (201). Covered by `tests/test_readrange.py` (14
+  round-trip tests, no live network). Segmentation of very large buffers is
+  out of scope (keep `count` modest).
 
 ### Added
 

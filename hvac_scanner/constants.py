@@ -791,6 +791,13 @@ PROP_IDS = {
     'protocolRevision':             139,
     'systemStatus':                 112,
     'databaseRevision':             155,
+    # Trend Log (used by ReadRange of the log-buffer)
+    'logBuffer':                    131,
+    'recordCount':                  141,
+    'totalRecordCount':             201,
+    'log-buffer':                   131,
+    'record-count':                 141,
+    'total-record-count':           201,
     # hyphenated aliases for convenience
     'object-name':                  77,
     'object-list':                  76,

@@ -249,6 +249,48 @@ class BACnetClient:
             )
         return result or {}
 
+    def read_range(self, ip: str, obj_type: int | str, obj_instance: int,
+                   prop_id: int | str = 'log-buffer',
+                   ref_index: int = 1, count: int = -10,
+                   array_index: Optional[int] = None,
+                   dnet: Optional[int] = None,
+                   dadr: "str | int | bytes | None" = None) -> list[tuple[str, Any]]:
+        """Issue a ReadRange (ByPosition) and return a list of (timestamp, value)
+        records. A negative `count` reads the most-recent ``|count|`` items.
+
+        See `read_property` for the MSTP `dnet`/`dadr` routing semantics.
+        """
+        self._throttle(ip)
+        invoke_id = self._next_invoke_id()
+        pkt = codec.build_read_range(obj_type, obj_instance, prop_id,
+                                     array_index=array_index, ref_index=ref_index,
+                                     count=count, invoke_id=invoke_id,
+                                     dnet=dnet, dadr=dadr)
+        with self._lock:
+            result = self._request_response(
+                ip, pkt, invoke_id, parser=codec.parse_read_range_ack
+            )
+        return result or []
+
+    def read_trend_log(self, ip: str, obj_instance: int,
+                       count: int = -10, ref_index: int = 1,
+                       dnet: Optional[int] = None,
+                       dadr: "str | int | bytes | None" = None) -> list[tuple[str, Any]]:
+        """Read the most-recent `|count|` records from a Trend Log's log-buffer.
+
+        Returns a list of (timestamp, value) tuples (empty if none / unreadable).
+        """
+        return self.read_range(ip, 'Trend Log', obj_instance, prop_id='log-buffer',
+                               ref_index=ref_index, count=count, dnet=dnet, dadr=dadr)
+
+    def read_record_count(self, ip: str, obj_instance: int,
+                          dnet: Optional[int] = None,
+                          dadr: "str | int | bytes | None" = None) -> int:
+        """Read a Trend Log's `record-count` (number of records currently held)."""
+        val = self.read_property(ip, 'Trend Log', obj_instance, 'record-count',
+                                 dnet=dnet, dadr=dadr)
+        return val if isinstance(val, int) and val >= 0 else 0
+
     def _request_response(self, ip: str, pkt: bytes, expected_invoke_id: int,
                           parser: Callable[[bytes], Any]) -> Any:
         """Send one packet and wait for the matching response.

@@ -146,6 +146,33 @@ def encode_context_unsigned(tag: int, value: int) -> bytes:
                       (value >> 8) & 0xFF, value & 0xFF])
 
 
+def _encode_app_unsigned(value: int) -> bytes:
+    """Encode an application-tagged Unsigned (tag 2), minimal length.
+
+    Used for the referenceIndex inside a ReadRange ByPosition SEQUENCE, whose
+    members are application-tagged (not context-tagged) per ASHRAE 135.
+    """
+    if value < 0x100:
+        body = bytes([value & 0xFF])
+    elif value < 0x10000:
+        body = struct.pack('!H', value)
+    elif value < 0x1000000:
+        body = value.to_bytes(3, 'big')
+    else:
+        body = struct.pack('!I', value)
+    return bytes([0x20 | len(body)]) + body  # 0x20 = application class, tag 2
+
+
+def _encode_app_signed(value: int) -> bytes:
+    """Encode an application-tagged signed INTEGER (tag 3), minimal two's-
+    complement length that preserves the sign bit (e.g. 200 needs 2 bytes,
+    -10 needs 1). Used for the ReadRange `count` (negative reads backwards)."""
+    length = 1
+    while not (-(1 << (8 * length - 1)) <= value < (1 << (8 * length - 1))):
+        length += 1
+    return bytes([0x30 | length]) + value.to_bytes(length, 'big', signed=True)  # 0x30 = app class, tag 3
+
+
 def encode_object_id(obj_type: int | str, obj_instance: int) -> bytes:
     """Encode an Object Identifier as 4 bytes (10 bits type, 22 bits instance)."""
     if isinstance(obj_type, str):
@@ -586,6 +613,57 @@ def build_read_property(obj_type: int | str, obj_instance: int,
     return build_bvlc(0x0A, npdu + bytes(apdu))  # 0x0A = Original-Unicast-NPDU
 
 
+def build_read_range(obj_type: int | str, obj_instance: int,
+                     prop_id: int | str = 'log-buffer',
+                     array_index: Optional[int] = None,
+                     ref_index: int = 1, count: int = -10,
+                     invoke_id: int = 0, max_apdu: int = 1476,
+                     dnet: Optional[int] = None,
+                     dadr: "str | int | bytes | None" = None) -> bytes:
+    """Build a Confirmed-Request ReadRange (service 26) BVLC packet.
+
+    Reads `count` items starting at `ref_index` from a list property — by
+    default the `log-buffer` of a Trend Log. The range is encoded ``ByPosition``
+    (ASHRAE 135 ReadRange): a **negative** count reads backwards, i.e. the most
+    recent ``|count|`` records, which is what callers usually want from a trend.
+
+    `dnet`/`dadr` carry the MSTP routing specifier, same as `build_read_property`.
+    """
+    max_apdu_code = {50: 0, 128: 1, 206: 2, 480: 3, 1024: 4}.get(max_apdu, 5)
+
+    npdu = build_npdu(expecting_reply=True, dnet=dnet, dadr=dadr)
+
+    apdu = bytearray([
+        0x00,                       # Confirmed-Request, flags=0
+        max_apdu_code & 0x0F,
+        invoke_id & 0xFF,
+        0x1A,                       # Service choice 26 = ReadRange
+    ])
+
+    # Context tag 0: Object Identifier
+    apdu += bytes([0x0C]) + encode_object_id(obj_type, obj_instance)
+
+    # Context tag 1: Property Identifier (1 or 2 bytes)
+    prop_val = resolve_property_id(prop_id)
+    if prop_val < 0x100:
+        apdu += bytes([0x19, prop_val])
+    else:
+        apdu += bytes([0x1A, (prop_val >> 8) & 0xFF, prop_val & 0xFF])
+
+    # Context tag 2: Array Index (optional)
+    if array_index is not None:
+        apdu += encode_context_unsigned(2, array_index)
+
+    # Context tag 3: Range = ByPosition SEQUENCE { referenceIndex Unsigned,
+    # count INTEGER } — SEQUENCE members are APPLICATION-tagged.
+    apdu += bytes([0x3E])                     # opening context tag 3
+    apdu += _encode_app_unsigned(ref_index)   # referenceIndex (app Unsigned)
+    apdu += _encode_app_signed(count)         # count (app INTEGER, signed)
+    apdu += bytes([0x3F])                     # closing context tag 3
+
+    return build_bvlc(0x0A, npdu + bytes(apdu))
+
+
 def parse_read_property_ack(data: bytes) -> Any:
     """Parse a ReadProperty-ACK and return the decoded value.
 
@@ -674,6 +752,123 @@ def parse_read_property_ack(data: bytes) -> Any:
         return None
     except (IndexError, struct.error):
         return None
+
+
+def _parse_log_record(data: bytes, idx: int) -> tuple[Any, int]:
+    """Parse one BACnetLogRecord. Returns ((timestamp_str, value), next_idx).
+
+    A record is: ctx0 timestamp (BACnetDateTime = application Date + Time),
+    ctx1 logDatum (a CHOICE whose option index is the context tag number —
+    real-value is [2]), optional ctx2 statusFlags. The logDatum is
+    context-tagged, so it cannot go through `_parse_app_value` (which only
+    decodes application tags) — the Real is unpacked directly here.
+    """
+    # ctx0 timestamp — opening 0x0E ... closing 0x0F
+    if data[idx] != 0x0E:
+        return None, _skip_tag(data, idx)  # unexpected; advance to avoid a loop
+    idx += 1
+    date_str, idx = _parse_app_value(data, idx)   # application Date (tag 10)
+    time_str, idx = _parse_app_value(data, idx)   # application Time (tag 11)
+    if idx < len(data) and data[idx] == 0x0F:
+        idx += 1
+    timestamp = f"{date_str} {time_str}"
+
+    # ctx1 logDatum — opening 0x1E, one context-tagged CHOICE option, closing 0x1F
+    value: Any = None
+    if idx < len(data) and data[idx] == 0x1E:
+        idx += 1
+        tag_num, tag_class, length, vstart, vend = _read_tag(data, idx)
+        if tag_class == 1 and length not in (6, 7):
+            raw = data[vstart:vend]
+            if tag_num == 2 and length == 4:        # real-value [2] REAL
+                value = struct.unpack('!f', raw)[0]
+            elif tag_num in (3, 4):                  # enum [3] / unsigned [4]
+                value = int.from_bytes(raw, 'big')
+            elif tag_num == 5:                       # signed [5] INTEGER
+                value = int.from_bytes(raw, 'big', signed=True)
+            elif tag_num == 1:                       # boolean [1]
+                value = bool(raw[0]) if raw else None
+            else:                                    # status/bitstring/etc.
+                value = raw.hex() if raw else None
+            idx = vend
+        else:
+            idx = vend
+        if idx < len(data) and data[idx] == 0x1F:
+            idx += 1
+
+    # optional ctx2 statusFlags
+    if idx < len(data) and (data[idx] & 0xF8) == 0x28:
+        idx = _skip_tag(data, idx)
+
+    return (timestamp, value), idx
+
+
+def parse_read_range_ack(data: bytes) -> list[tuple[str, Any]]:
+    """Parse a ReadRange-ACK; return a list of ``(timestamp, value)`` records.
+
+    Decodes a Trend Log ``log-buffer`` response. Returns ``[]`` for error
+    responses or anything unparseable (never raises). Real logDatum values come
+    back as floats; other CHOICE types as their best-effort decoded value.
+    """
+    records: list[tuple[str, Any]] = []
+    try:
+        if len(data) < 4 or data[0] != BACNET_BVLC_TYPE:
+            return records
+        idx = 4  # skip BVLC
+
+        if idx + 2 > len(data) or data[idx] != 0x01:
+            return records
+        npdu_ctrl = data[idx + 1]
+        idx += 2
+        if npdu_ctrl & 0x20:
+            idx += 2
+            dlen = data[idx]
+            idx += 1 + dlen
+        if npdu_ctrl & 0x08:
+            idx += 2
+            slen = data[idx]
+            idx += 1 + slen
+        if npdu_ctrl & 0x20:
+            idx += 1
+        if idx >= len(data):
+            return records
+
+        # Complex-ACK (type 3) only
+        if (data[idx] >> 4) & 0x0F != 3:
+            return records
+        idx += 1  # PDU type
+        idx += 1  # invoke ID
+        if idx >= len(data) or data[idx] != 0x1A:  # 26 = ReadRange
+            return records
+        idx += 1
+
+        # Skip ctx0 objectId, ctx1 propId, optional ctx2 arrayIndex,
+        # ctx3 resultFlags, ctx4 itemCount.
+        if idx < len(data) and (data[idx] & 0xF8) == 0x08:
+            idx = _skip_tag(data, idx)
+        if idx < len(data) and (data[idx] & 0xF8) == 0x18:
+            idx = _skip_tag(data, idx)
+        if idx < len(data) and (data[idx] & 0xF8) == 0x28:
+            idx = _skip_tag(data, idx)
+        if idx < len(data) and (data[idx] & 0xF8) == 0x38:  # resultFlags
+            idx = _skip_tag(data, idx)
+        if idx < len(data) and (data[idx] & 0xF8) == 0x48:  # itemCount
+            idx = _skip_tag(data, idx)
+
+        # ctx5 itemData — opening 0x5E ... closing 0x5F
+        if idx >= len(data) or data[idx] != 0x5E:
+            return records
+        idx += 1
+        while idx < len(data) and data[idx] != 0x5F:
+            rec, idx = _parse_log_record(data, idx)
+            if rec is not None:
+                records.append(rec)
+        return records
+
+    except BACnetParseError:
+        return records
+    except (IndexError, struct.error):
+        return records
 
 
 def _parse_app_value(data: bytes, idx: int) -> tuple[Any, int]:
